@@ -44,6 +44,7 @@ except ImportError:
     BOLD = CYAN = RESET = ""
 
 from options_core.greeks import prob_otm_put, put_delta
+from options_core.tickers import load_ticker_file, normalize_ticker
 from options_core.risk import GUARDRAILS, check_csp, stress_loss_csp
 from options_core.volatility import hv_rank
 
@@ -275,7 +276,9 @@ td:first-child,td:nth-child(5){{text-align:left}}
 def parse_args():
     p = argparse.ArgumentParser(description="Screen cash-secured put candidates.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    p.add_argument("--tickers", nargs="+", required=True, metavar="TICKER")
+    p.add_argument("--tickers", nargs="+", metavar="TICKER")
+    p.add_argument("--tickers-file", metavar="FILE.txt",
+                   help="Ticker file, e.g. from stock_screener.py --emit-tickers")
     p.add_argument("--capital", type=float, required=True, help="Account size in $ (drives guardrails)")
     p.add_argument("--min-dte", type=int, default=GUARDRAILS.min_dte)
     p.add_argument("--max-dte", type=int, default=GUARDRAILS.max_dte)
@@ -289,16 +292,22 @@ def parse_args():
 
 def main():
     a = parse_args()
+    tickers = [normalize_ticker(t) for t in (a.tickers or [])]
+    if a.tickers_file:
+        tickers += load_ticker_file(a.tickers_file)
+    tickers = list(dict.fromkeys(tickers))
+    if not tickers:
+        sys.exit("Give --tickers and/or --tickers-file")
     g = replace(GUARDRAILS, min_dte=a.min_dte, max_dte=a.max_dte,
                 min_abs_delta=a.min_delta, max_abs_delta=a.max_delta)
     print(f"Options Screener v1 — cash-secured puts | account ${a.capital:,.0f} | "
           f"DTE {g.min_dte}-{g.max_dte} | |delta| {g.min_abs_delta}-{g.max_abs_delta}")
     results = []
-    for i, tk in enumerate(a.tickers):
-        r = screen_ticker(tk.upper().strip(), a.capital, g)
+    for i, tk in enumerate(tickers):
+        r = screen_ticker(tk, a.capital, g)
         results.append(r)
         print_result(r, a.top)
-        if i < len(a.tickers) - 1:
+        if i < len(tickers) - 1:
             time.sleep(a.throttle)
     if a.export_html:
         export_html(results, a.export_html, a.capital, g)

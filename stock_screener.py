@@ -23,12 +23,15 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 import time
 import math
 import csv
 from datetime import datetime, timedelta
 from typing import Optional
+
+from options_core.tickers import load_ticker_file, normalize_ticker, save_ticker_file
 
 # ── optional colour support ───────────────────────────────────────────────────
 try:
@@ -205,18 +208,20 @@ def check_insider_buying(ticker_obj) -> CriterionResult:
         buys = sells = 0
         buy_shares = sell_shares = 0
 
-        tx_col = None
-        for col in ["Transaction", "Text", "Type"]:
-            if col in recent.columns:
-                tx_col = col
-                break
+        # yfinance now leaves "Transaction" blank and puts "Sale at price ..." in "Text",
+        # so classify from every descriptive column combined.
+        tx_cols = [c for c in ["Transaction", "Text", "Type"] if c in recent.columns]
+        tx_col = tx_cols[0] if tx_cols else None
 
         shares_col = "Shares" if "Shares" in recent.columns else None
 
         for _, row in recent.iterrows():
             is_buy = False
             if tx_col:
-                txt = str(row.get(tx_col, "")).lower()
+                txt = " ".join(str(row.get(c, "")) for c in tx_cols).lower()
+                # option exercises/conversions, awards and gifts are neither open-market buys nor sells
+                if any(w in txt for w in ["conversion", "exercise", "award", "grant", "gift"]):
+                    continue
                 is_buy = any(w in txt for w in ["buy", "purchase", "acquisition"])
                 is_sell = any(w in txt for w in ["sell", "sale", "disposition"])
             elif shares_col:
@@ -455,6 +460,8 @@ class StockResult:
         self.criteria = []          # list of CriterionResult
         self.score    = 0.0
         self.error    = None
+        self.avg_volume = None      # shares/day, for the options-ready gate
+        self.market_cap = None
 
     @property
     def rating(self) -> str:
@@ -486,6 +493,8 @@ def screen_ticker(ticker: str) -> StockResult:
         result.price  = info.get("currentPrice") or info.get("regularMarketPrice")
         result.name   = info.get("longName") or info.get("shortName") or ticker
         result.sector = info.get("sector", "Unknown")
+        result.avg_volume = info.get("averageVolume")
+        result.market_cap = info.get("marketCap")
 
         # Historical price data (5 years)
         hist = t.history(period="5y")
@@ -1061,14 +1070,56 @@ def export_html(results: list, path: str, min_score: float):
     print(f"  Open it in any browser: open {path}   (macOS)  or  start {path}   (Windows)")
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  OPTIONS HAND-OFF
+#  The stock screener finds cheap/quality businesses (often beaten-down names whose
+#  option chains are thin). A put seller also needs liquid options, so only names that
+#  clear this gate are handed to options_screener.py.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+OPTIONS_MIN_AVG_VOLUME = 1_000_000      # shares/day
+OPTIONS_MIN_MARKET_CAP = 10_000_000_000  # $10B
+
+
+def options_ready(r: "StockResult"):
+    """Return (ok, reason). Cheap checks first; the listed-options lookup runs last."""
+    if r.error:
+        return False, "no data"
+    if (r.avg_volume or 0) < OPTIONS_MIN_AVG_VOLUME:
+        return False, f"avg volume {(r.avg_volume or 0):,.0f} < {OPTIONS_MIN_AVG_VOLUME:,}"
+    if (r.market_cap or 0) < OPTIONS_MIN_MARKET_CAP:
+        return False, f"market cap ${(r.market_cap or 0)/1e9:.1f}B < ${OPTIONS_MIN_MARKET_CAP/1e9:.0f}B"
+    try:
+        if not yf.Ticker(r.ticker).options:
+            return False, "no listed options"
+    except Exception as e:
+        return False, f"options lookup failed: {e}"
+    return True, ""
+
+
+def emit_tickers(results, path: str, min_score: float):
+    picked, skipped = [], []
+    for r in sorted(results, key=lambda r: -r.score):
+        if r.error or r.score < min_score:
+            continue
+        ok, why = options_ready(r)
+        (picked if ok else skipped).append((r, why))
+    save_ticker_file(path, [r.ticker for r, _ in picked],
+                     f"Generated {datetime.now():%Y-%m-%d %H:%M} by stock_screener.py\n"
+                     f"score >= {min_score}, avg volume >= {OPTIONS_MIN_AVG_VOLUME:,}, "
+                     f"market cap >= ${OPTIONS_MIN_MARKET_CAP/1e9:.0f}B, options listed\n"
+                     f"Next: python options_screener.py --tickers-file {os.path.basename(path)} --capital N")
+    print(f"\n{BOLD}Options hand-off:{RESET} {len(picked)} tickers -> {path} "
+          f"({len(skipped)} scored >= {min_score} but not options-ready)")
+    for r, why in skipped[:15]:
+        print(f"  {YELLOW}skip{RESET} {r.ticker:6s} {why}")
+    if len(skipped) > 15:
+        print(f"  ... and {len(skipped) - 15} more")
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  S&P 500 / NASDAQ 100 universe fetcher
 # ═══════════════════════════════════════════════════════════════════════════════
-
-def normalize_ticker(t: str) -> str:
-    """Wikipedia uses BRK.B; yfinance wants BRK-B."""
-    return str(t).strip().upper().replace(".", "-")
-
 
 def fetch_sp500_tickers() -> list[str]:
     """Fetch S&P 500 tickers from Wikipedia. Raises on failure (no silent fallback)."""
@@ -1082,16 +1133,6 @@ def fetch_sp500_tickers() -> list[str]:
         if "Symbol" in table.columns and len(table) > 400:
             return list(dict.fromkeys(normalize_ticker(t) for t in table["Symbol"]))
     raise ValueError("S&P 500 table not found on Wikipedia page (layout changed?)")
-
-
-def load_watchlist_file(path: str) -> list[str]:
-    """One ticker per line; '#' starts a comment; commas/spaces also separate tickers."""
-    tickers = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.split("#", 1)[0].replace(",", " ")
-            tickers += [normalize_ticker(t) for t in line.split()]
-    return list(dict.fromkeys(tickers))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1120,6 +1161,11 @@ def parse_args():
                    help="Save all results to a CSV file")
     p.add_argument("--export-html", metavar="FILE.html",
                    help="Save a self-contained HTML report (open in any browser)")
+    p.add_argument("--emit-tickers", metavar="FILE.txt",
+                   help="Write options-ready picks (score >= --emit-min-score, liquid, optionable) "
+                        "to a ticker file for options_screener.py --tickers-file")
+    p.add_argument("--emit-min-score", type=float, default=5.0,
+                   help="Minimum score for --emit-tickers (default: 5.0)")
     p.add_argument("--throttle", type=float, default=THROTTLE_SECONDS,
                    help=f"Seconds to wait between API calls (default: {THROTTLE_SECONDS})")
     return p.parse_args()
@@ -1134,7 +1180,7 @@ def main():
         if args.tickers:
             tickers = [normalize_ticker(t) for t in args.tickers]
         elif args.watchlist_file:
-            tickers = load_watchlist_file(args.watchlist_file)
+            tickers = load_ticker_file(args.watchlist_file)
             print(f"{GREEN}Loaded {len(tickers)} tickers from {args.watchlist_file}.{RESET}")
         elif args.watchlist == "sp500":
             print(f"{CYAN}Fetching S&P 500 ticker list...{RESET}")
@@ -1198,6 +1244,9 @@ def main():
 
     if args.export_html:
         export_html(results, args.export_html, args.min_score)
+
+    if args.emit_tickers:
+        emit_tickers(results, args.emit_tickers, args.emit_min_score)
 
     # ── Top picks summary ─────────────────────────────────────────────────────
     top = sorted([r for r in results if not r.error and r.score >= 5],
