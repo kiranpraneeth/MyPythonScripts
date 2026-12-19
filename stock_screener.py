@@ -16,6 +16,7 @@ Usage:
     python stock_screener.py                          # screen default watchlist
     python stock_screener.py --tickers AAPL MSFT GOOG # screen specific tickers
     python stock_screener.py --watchlist sp500        # screen S&P 500 universe
+    python stock_screener.py --watchlist-file watchlist.txt  # your own list
     python stock_screener.py --min-score 5            # only show stocks scoring 5+/7
     python stock_screener.py --export results.csv      # also save to CSV
     python stock_screener.py --export-html report.html # save as browser report
@@ -1064,21 +1065,33 @@ def export_html(results: list, path: str, min_score: float):
 #  S&P 500 / NASDAQ 100 universe fetcher
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def normalize_ticker(t: str) -> str:
+    """Wikipedia uses BRK.B; yfinance wants BRK-B."""
+    return str(t).strip().upper().replace(".", "-")
+
+
 def fetch_sp500_tickers() -> list[str]:
-    """Fetch S&P 500 tickers from Wikipedia."""
-    try:
-        import urllib.request
-        url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            html = resp.read().decode("utf-8")
-        # Quick parse — find tickers in the first table
-        import re
-        tickers = re.findall(r'<td><a[^>]*>([A-Z]{1,5})</a></td>', html)
-        if tickers:
-            return list(dict.fromkeys(tickers))[:505]
-    except Exception as e:
-        print(f"{YELLOW}Warning: Could not fetch S&P 500 list: {e}{RESET}")
-    return []
+    """Fetch S&P 500 tickers from Wikipedia. Raises on failure (no silent fallback)."""
+    import io
+    import urllib.request
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (MyPythonScripts watchlist fetch)"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        page = resp.read().decode("utf-8")
+    for table in pd.read_html(io.StringIO(page)):
+        if "Symbol" in table.columns and len(table) > 400:
+            return list(dict.fromkeys(normalize_ticker(t) for t in table["Symbol"]))
+    raise ValueError("S&P 500 table not found on Wikipedia page (layout changed?)")
+
+
+def load_watchlist_file(path: str) -> list[str]:
+    """One ticker per line; '#' starts a comment; commas/spaces also separate tickers."""
+    tickers = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].replace(",", " ")
+            tickers += [normalize_ticker(t) for t in line.split()]
+    return list(dict.fromkeys(tickers))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1094,7 +1107,9 @@ def parse_args():
     p.add_argument("--tickers", nargs="+", metavar="TICKER",
                    help="Space-separated list of tickers to screen")
     p.add_argument("--watchlist", choices=["default", "sp500"], default="default",
-                   help="Use a pre-built watchlist (ignored if --tickers is set)")
+                   help="Use a pre-built watchlist (ignored if --tickers or --watchlist-file is set)")
+    p.add_argument("--watchlist-file", metavar="FILE.txt",
+                   help="Read tickers from a text file (one per line, # comments allowed)")
     p.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE,
                    help=f"Minimum score to show in summary table (default: {DEFAULT_MIN_SCORE})")
     p.add_argument("--verbose", action="store_true", default=True,
@@ -1115,18 +1130,22 @@ def main():
     verbose = args.verbose and not args.quiet
 
     # ── Build ticker list ─────────────────────────────────────────────────────
-    if args.tickers:
-        tickers = [t.upper().strip() for t in args.tickers]
-    elif args.watchlist == "sp500":
-        print(f"{CYAN}Fetching S&P 500 ticker list...{RESET}")
-        tickers = fetch_sp500_tickers()
-        if not tickers:
-            print(f"{YELLOW}Falling back to default watchlist.{RESET}")
-            tickers = DEFAULT_WATCHLIST
-        else:
+    try:
+        if args.tickers:
+            tickers = [normalize_ticker(t) for t in args.tickers]
+        elif args.watchlist_file:
+            tickers = load_watchlist_file(args.watchlist_file)
+            print(f"{GREEN}Loaded {len(tickers)} tickers from {args.watchlist_file}.{RESET}")
+        elif args.watchlist == "sp500":
+            print(f"{CYAN}Fetching S&P 500 ticker list...{RESET}")
+            tickers = fetch_sp500_tickers()
             print(f"{GREEN}Got {len(tickers)} tickers.{RESET}")
-    else:
-        tickers = DEFAULT_WATCHLIST
+        else:
+            tickers = DEFAULT_WATCHLIST
+    except Exception as e:
+        sys.exit(f"{RED}Could not build ticker list: {e}{RESET}")
+    if not tickers:
+        sys.exit(f"{RED}Ticker list is empty.{RESET}")
 
     print(f"\n{BOLD}Stock Screener — 7 Criteria{RESET}")
     print(f"Screening {len(tickers)} tickers  |  min score: {args.min_score}/7")

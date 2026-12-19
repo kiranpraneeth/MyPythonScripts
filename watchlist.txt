@@ -1,0 +1,33 @@
+# Starter list: stable, liquid, optionable names you'd be happy to own
+# (suits cash-secured puts / the Wheel). One ticker per line, # for comments.
+
+# Staples
+KO
+PEP
+PG
+WMT
+COST
+MCD
+
+# Healthcare
+JNJ
+ABBV
+LLY
+MRK
+
+# Financials / payments
+V
+MA
+JPM
+
+# Tech / industrial
+MSFT
+AAPL
+CSCO
+HON
+CAT
+
+# Energy / telecom
+XOM
+CVX
+VZ
